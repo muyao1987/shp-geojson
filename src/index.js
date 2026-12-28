@@ -12,12 +12,13 @@
  *
  * @module shp-geojson
  */
-import proj4 from "proj4"
 import parseDbf from "parsedbf"
 import { unzip } from "./unzip.js"
 import { binaryAjax } from "./binaryajax.js"
 import parseShp from "./parseShp.js"
-import { getProj4 } from "./proj4"
+import { getProj4 } from "./proj4.js"
+
+export { proj4, getProj4, getCrsList } from "./proj4.js"
 
 const URL = globalThis.URL
 
@@ -34,10 +35,7 @@ const toUint8Arr = (b) => {
   if (isArrayBuffer(b)) {
     return new Uint8Array(b)
   }
-  if (isArrayBuffer(b.buffer)) {
-    if (b.BYTES_PER_ELEMENT === 1) {
-      return b
-    }
+  if (ArrayBuffer.isView(b) && isArrayBuffer(b.buffer)) {
     return new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
   }
   throw new Error("invalid buffer like object")
@@ -77,6 +75,63 @@ function isDataView(subject) {
   return subject instanceof globalThis.DataView || Object.prototype.toString.call(subject) === "[object DataView]"
 }
 
+const normalizeEncoding = (value) => {
+  let text = toString(value)
+  if (!text) {
+    return undefined
+  }
+  text = text.replace(/^\uFEFF/, "").replace(/\0/g, "").trim()
+  if (!text) {
+    return undefined
+  }
+  const key = text.toUpperCase().replace(/\s+/g, "")
+  const aliases = {
+    UTF8: "utf-8",
+    "UTF-8": "utf-8",
+    CP936: "gbk",
+    936: "gbk",
+    ANSI936: "gbk",
+    GB2312: "gbk",
+    GBK: "gbk",
+    CP950: "big5",
+    950: "big5",
+    BIG5: "big5",
+    CP1252: "windows-1252",
+    1252: "windows-1252"
+  }
+  return aliases[key] || text
+}
+
+const resolveProj = (value) => {
+  if (!value) {
+    return false
+  }
+  if (typeof value === "object" && typeof value.inverse === "function") {
+    return value
+  }
+  const definition = toString(value)
+  if (!definition) {
+    return false
+  }
+  try {
+    return getProj4(definition.trim())
+  } catch (e) {
+    return false
+  }
+}
+
+const stripSuffix = (base, suffix) => {
+  const match = /^([^?#]*)(.*)$/.exec(base)
+  return match[1].slice(0, -suffix.length) + match[2]
+}
+
+const attachFileName = (parsed, fileName) => {
+  if (parsed && (typeof parsed === "object" || typeof parsed === "function")) {
+    parsed.fileName = fileName
+  }
+  return parsed
+}
+
 /**
  * 将 parseShp 解析出的几何体数组与 parseDbf 解析出的属性数组，按记录顺序组合为标准的 GeoJSON FeatureCollection。
  *
@@ -88,11 +143,12 @@ function isDataView(subject) {
  * @example // 将几何数组与属性数组组合为 FeatureCollection
  * const geojson = shpUtil.combine([geometries, properties])
  */
-export const combine = function ([shp, dbf]) {
+export const combine = function ([shp, dbf] = []) {
   const out = {}
   out.type = "FeatureCollection"
   out.features = []
   let i = 0
+  shp = shp || []
   const len = shp.length
   if (!dbf) {
     dbf = []
@@ -125,52 +181,82 @@ export const combine = function ([shp, dbf]) {
  * const geojson = await shpUtil.parseZip(await response.arrayBuffer())
  */
 export const parseZip = async function (buffer, whiteList, encoding, crs) {
-  let key
   buffer = toUint8Arr(buffer)
-  const zip = await unzip(buffer)
-  const names = []
-  whiteList = whiteList || []
-  for (key in zip) {
-    if (key.indexOf("__MACOSX") !== -1) {
+  let whiteListItems = []
+  if (Array.isArray(whiteList)) {
+    whiteListItems = whiteList
+  } else if (whiteList) {
+    whiteListItems = [whiteList]
+  }
+  const extraExts = whiteListItems
+    .map(function (ext) {
+      return String(ext).replace(/^\./, "").trim().toLowerCase()
+    })
+    .filter(Boolean)
+  const zip = await unzip(buffer, extraExts)
+  const entries = []
+  for (const rawKey of Object.keys(zip)) {
+    const key = String(rawKey).replace(/\\/g, "/")
+    const parts = key.split("/")
+    const baseName = parts[parts.length - 1]
+    if (!baseName || baseName.charAt(0) === "." || parts.indexOf("__MACOSX") !== -1) {
       continue
     }
-    if (key.slice(-4).toLowerCase() === ".shp") {
-      names.push(key.slice(0, -4))
-      zip[key.slice(0, -3) + key.slice(-3).toLowerCase()] = zip[key]
-    } else if (key.slice(-4).toLowerCase() === ".prj") {
-      let nowProj
-      try {
-        nowProj = getProj4(crs || zip[key])
-      } catch (e) {
-        console.error("该坐标系proj4未解析,将原样转出", e)
-        nowProj = getProj4("EPSG:4326")
-      }
-      zip[key.slice(0, -3) + key.slice(-3).toLowerCase()] = proj4(nowProj)
-    } else if (key.slice(-5).toLowerCase() === ".json" || whiteList.indexOf(key.split(".").pop()) > -1) {
-      names.push(key.slice(0, -3) + key.slice(-3).toLowerCase())
-    } else if (key.slice(-4).toLowerCase() === ".dbf" || key.slice(-4).toLowerCase() === ".cpg") {
-      zip[key.slice(0, -3) + key.slice(-3).toLowerCase()] = zip[key]
+    const dotIndex = baseName.lastIndexOf(".")
+    if (dotIndex <= 0) {
+      continue
+    }
+    entries.push({
+      key: key,
+      value: zip[rawKey],
+      extension: baseName.slice(dotIndex + 1).toLowerCase(),
+      lookupKey: key.toLowerCase()
+    })
+  }
+  const files = {}
+  for (const entry of entries) {
+    files[entry.lookupKey] = entry.value
+  }
+  const layers = []
+  for (const entry of entries) {
+    const ext = entry.extension
+    const withoutExt = entry.key.slice(0, -(ext.length + 1))
+    if (ext === "shp") {
+      layers.push({
+        type: "shp",
+        name: withoutExt,
+        lookupBase: entry.lookupKey.slice(0, -(ext.length + 1))
+      })
+    } else if (ext === "json" || ext === "geojson" || extraExts.indexOf(ext) > -1) {
+      layers.push({ type: "json", name: withoutExt, value: entry.value })
     }
   }
-  if (!names.length) {
+  if (!layers.length) {
     throw new Error("no layers founds")
   }
-  const geojson = names.map(function (name) {
-    let parsed, dbf
-    const lastDotIdx = name.lastIndexOf(".")
-    if (lastDotIdx > -1 && name.slice(lastDotIdx).indexOf("json") > -1) {
-      parsed = JSON.parse(zip[name])
-      parsed.fileName = name.slice(0, lastDotIdx)
-    } else if (whiteList.indexOf(name.slice(lastDotIdx + 1)) > -1) {
-      parsed = zip[name]
-      parsed.fileName = name
-    } else {
-      if (zip[name + ".dbf"]) {
-        dbf = parseDbf(zip[name + ".dbf"], encoding || zip[name + ".cpg"])
-      }
-      parsed = combine([parseShp(zip[name + ".shp"], zip[name + ".prj"]), dbf])
-      parsed.fileName = name
+  const geojson = layers.map(function (layer) {
+    if (layer.type === "json") {
+      const text = typeof layer.value === "string" ? layer.value : toString(layer.value)
+      return attachFileName(JSON.parse(text), layer.name)
     }
+    const shp = files[layer.lookupBase + ".shp"]
+    const dbfData = files[layer.lookupBase + ".dbf"]
+    const cpgData = files[layer.lookupBase + ".cpg"]
+    const prjData = files[layer.lookupBase + ".prj"]
+    let trans = false
+    const projSource = crs || prjData
+    if (projSource) {
+      trans = resolveProj(projSource)
+      if (!trans) {
+        console.error("该坐标系proj4未解析,将原样转出")
+      }
+    }
+    let dbf
+    if (dbfData) {
+      dbf = parseDbf(dbfData, normalizeEncoding(encoding || cpgData))
+    }
+    const parsed = combine([parseShp(shp, trans), dbf])
+    parsed.fileName = layer.name
     return parsed
   })
   if (geojson.length === 1) {
@@ -180,45 +266,38 @@ export const parseZip = async function (buffer, whiteList, encoding, crs) {
   }
 }
 
-/** 下载 zip 文件并解析为 GeoJSON（内部辅助函数）。 */
+/* 下载 zip 文件并解析为 GeoJSON（内部辅助函数）。 */
 async function getZip(base, whiteList, encoding, crs) {
   const a = await binaryAjax(base)
   return parseZip(a, whiteList, encoding, crs)
 }
 
-/** 下载 base.shp 与 base.prj 并解析为 geometry 数组（prj 缺失或解析失败时不做投影转换）（内部辅助函数）。 */
-const handleShp = async (base) => {
+/* 下载 base.shp 与 base.prj 并解析为 geometry 数组（prj 缺失或解析失败时不做投影转换）（内部辅助函数）。 */
+const handleShp = async (base, crs) => {
   const args = await Promise.all([binaryAjax(base, "shp"), binaryAjax(base, "prj")])
-  let prj = false
-  try {
-    if (args[1]) {
-      prj = proj4(args[1])
-    }
-  } catch (e) {
-    prj = false
-  }
+  const prj = resolveProj(crs || args[1])
   return parseShp(args[0], prj)
 }
 
-/** 下载 base.dbf 与 base.cpg 并解析为属性数组（dbf 缺失时返回 undefined）（内部辅助函数）。 */
-const handleDbf = async (base) => {
+/* 下载 base.dbf 与 base.cpg 并解析为属性数组（dbf 缺失时返回 undefined）（内部辅助函数）。 */
+const handleDbf = async (base, encoding) => {
   const [dbf, cpg] = await Promise.all([binaryAjax(base, "dbf"), binaryAjax(base, "cpg")])
   if (!dbf) {
     return
   }
-  return parseDbf(dbf, cpg)
+  return parseDbf(dbf, normalizeEncoding(encoding || cpg))
 }
 
-/** 判断 URL 路径的扩展名是否为指定后缀（内部辅助函数）。 */
+/* 判断 URL 路径的扩展名是否为指定后缀（内部辅助函数）。 */
 const checkSuffix = (base, suffix) => {
-  const url = new URL(base, globalThis?.document?.location)
-  return url.pathname.slice(-4).toLowerCase() === suffix
+  const path = String(base).split(/[?#]/)[0]
+  return path.slice(-suffix.length).toLowerCase() === suffix
 }
-/** 解析 { shp, dbf, cpg, prj } 形式的二进制对象数据（内部辅助函数）。 */
-const fromObject = ({ shp, dbf, cpg, prj }) => {
-  const things = [_parseShp(shp, prj)]
+/* 解析 { shp, dbf, cpg, prj } 形式的二进制对象数据（内部辅助函数）。 */
+const fromObject = ({ shp, dbf, cpg, prj }, encoding, crs) => {
+  const things = [_parseShp(shp, crs || prj)]
   if (dbf) {
-    things.push(_parseDbf(dbf, cpg))
+    things.push(_parseDbf(dbf, encoding || cpg))
   }
   return combine(things)
 }
@@ -249,11 +328,14 @@ const fromObject = ({ shp, dbf, cpg, prj }) => {
  */
 export const getShapefile = async function (base, whiteList, encoding, crs) {
   if (typeof base !== "string") {
+    if (base && typeof base === "object" && typeof base.arrayBuffer === "function") {
+      return parseZip(await base.arrayBuffer(), whiteList, encoding, crs)
+    }
     if (isArrayBuffer(base) || ArrayBuffer.isView(base) || isDataView(base)) {
       return parseZip(base, whiteList, encoding, crs)
     }
-    if (base.shp) {
-      return fromObject(base)
+    if (base && typeof base === "object" && base.shp) {
+      return fromObject(base, encoding, crs)
     }
     throw new TypeError("must be a string, some sort of Buffer, or an object with at least a .shp property")
   }
@@ -261,9 +343,9 @@ export const getShapefile = async function (base, whiteList, encoding, crs) {
     return getZip(base, whiteList, encoding, crs)
   }
   if (checkSuffix(base, ".shp")) {
-    base = base.slice(0, -4)
+    base = stripSuffix(base, ".shp")
   }
-  const results = await Promise.all([handleShp(base), handleDbf(base)])
+  const results = await Promise.all([handleShp(base, crs), handleDbf(base, encoding)])
   return combine(results)
 }
 
@@ -296,10 +378,13 @@ export const toGeoJSON = getShapefile
  */
 const _parseShp = function (shp, prj) {
   shp = toDataView(shp)
+  if (prj && typeof prj === "object" && typeof prj.inverse === "function") {
+    return parseShp(shp, prj)
+  }
   prj = toString(prj)
   if (typeof prj === "string") {
     try {
-      prj = proj4(prj)
+      prj = getProj4(prj.trim())
     } catch (e) {
       prj = false
     }
@@ -318,8 +403,7 @@ const _parseShp = function (shp, prj) {
  */
 const _parseDbf = function (dbf, cpg) {
   dbf = toDataView(dbf)
-  cpg = toString(cpg)
-  return parseDbf(dbf, cpg)
+  return parseDbf(dbf, normalizeEncoding(cpg))
 }
 
 // export default getShapefile

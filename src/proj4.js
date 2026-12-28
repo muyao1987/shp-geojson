@@ -162,11 +162,20 @@ proj4.defs("EPSG:4554", "+proj=tmerc +lat_0=0 +lon_0=135 +k=1 +x_0=500000 +y_0=0
  * @throws 当传入的坐标系无法被 proj4 识别时抛出错误。
  */
 export function getProj4(value) {
-  if (window.proj4) {
-    return window.proj4(value)
+  let globalProj4 = null
+  if (typeof window !== "undefined") {
+    if (typeof window.proj4 === "function") {
+      globalProj4 = window.proj4
+    } else if (window.mars3d && typeof window.mars3d.proj4 === "function") {
+      globalProj4 = window.mars3d.proj4
+    }
   }
-  if (window.mars3d && window.mars3d.proj4) {
-    return window.mars3d.proj4(value)
+  if (globalProj4 && globalProj4 !== proj4) {
+    try {
+      return globalProj4(value)
+    } catch (e) {
+      // 页面全局 proj4 可能未注册内置坐标系定义，回退到内置实例
+    }
   }
   return proj4(value)
 }

@@ -40,7 +40,7 @@ function isClockWise(array) {
   }
 }
 
-/** 通过外包矩形快速判断 outer 是否可能包含 inner（内部辅助函数）。 */
+/* 通过外包矩形快速判断 outer 是否可能包含 inner（内部辅助函数）。 */
 function contains(outer, inner) {
   if (outer.bbox[0] > inner.bbox[0]) {
     return false
@@ -57,6 +57,18 @@ function contains(outer, inner) {
   return true
 }
 
+function closeRing(ring) {
+  if (!ring.length) {
+    return ring
+  }
+  const first = ring[0]
+  const last = ring[ring.length - 1]
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    return ring.concat([first.slice()])
+  }
+  return ring
+}
+
 /**
  * 区分多边形的外环（顺时针）与内环（逆时针/岛洞），并将内环挂到包含它的外环下，组装为 GeoJSON polygon 坐标结构（内部辅助函数）。
  * @param {Array<Array<Array<number>>>} rings - 原始环数组。
@@ -66,12 +78,20 @@ function handleRings(rings) {
   const outers = []
   const inners = []
   for (const ring of rings) {
-    const processed = isClockWise(ring)
+    if (!Array.isArray(ring) || ring.length < 3) {
+      continue
+    }
+    const processed = isClockWise(closeRing(ring))
     if (processed.clockWise) {
       outers.push(processed)
     } else {
       inners.push(processed)
     }
+  }
+  if (!outers.length) {
+    return rings
+      .filter((ring) => Array.isArray(ring) && ring.length >= 3)
+      .map((ring) => [closeRing(ring)])
   }
   // this is an optimization,
   // but it would also put in weird bad rings that would otherwise get left out
@@ -171,7 +191,7 @@ ParseShp.prototype.parseZArrayGroup = function (data, zOffset, num, coordinates)
 ParseShp.prototype.parseMultiPoint = function (data) {
   const out = {}
   const num = data.getInt32(32, true)
-  if (!num) {
+  if (!num || num < 0) {
     return null
   }
   const mins = this.parseCoord(data, 0)
@@ -192,14 +212,12 @@ ParseShp.prototype.parseZMultiPoint = function (data) {
   if (!geoJson) {
     return null
   }
-  let num
-  if (geoJson.type === "Point") {
-    geoJson.coordinates.push(data.getFloat64(72, true))
-    return geoJson
-  } else {
-    num = geoJson.coordinates.length
-  }
+  const num = data.getInt32(32, true)
   const zOffset = 52 + (num << 4)
+  if (geoJson.type === "Point") {
+    geoJson.coordinates.push(data.getFloat64(zOffset, true))
+    return geoJson
+  }
   geoJson.coordinates = this.parseZPointArray(data, zOffset, num, geoJson.coordinates)
   return geoJson
 }
@@ -213,6 +231,9 @@ ParseShp.prototype.parsePolyline = function (data) {
   const maxs = this.parseCoord(data, 16)
   out.bbox = [mins[0], mins[1], maxs[0], maxs[1]]
   const num = data.getInt32(36, true)
+  if (!num || num < 0) {
+    return null
+  }
   let offset, partOffset
   if (numParts === 1) {
     out.type = "LineString"
@@ -247,7 +268,7 @@ ParseShp.prototype.parseZPolyline = function (data) {
   }
 }
 ParseShp.prototype.polyFuncs = function (out) {
-  if (!out) {
+  if (!out || !Array.isArray(out.coordinates) || !out.coordinates.length) {
     return out
   }
   if (out.type === "LineString") {
@@ -256,6 +277,9 @@ ParseShp.prototype.polyFuncs = function (out) {
     return out
   } else {
     out.coordinates = handleRings(out.coordinates)
+    if (!out.coordinates.length) {
+      return null
+    }
     if (out.coordinates.length === 1) {
       out.type = "Polygon"
       out.coordinates = out.coordinates[0]
@@ -280,7 +304,11 @@ const shpFuncObj = {
   11: "parseZPoint",
   13: "parseZPolyline",
   15: "parseZPolygon",
-  18: "parseZMultiPoint"
+  18: "parseZMultiPoint",
+  21: "parsePoint",
+  23: "parsePolyline",
+  25: "parsePolygon",
+  28: "parseMultiPoint"
 }
 
 function makeParseCoord(trans) {
@@ -306,16 +334,16 @@ function ParseShp(buffer, trans) {
   if (!(this instanceof ParseShp)) {
     return new ParseShp(buffer, trans)
   }
+  if (!buffer || buffer.byteLength < 100) {
+    throw new Error("invalid shp file")
+  }
   this.buffer = buffer
   this.headers = this.parseHeader()
   this.shpFuncs(trans)
   this.rows = this.getRows()
 }
 ParseShp.prototype.shpFuncs = function (tran) {
-  let num = this.headers.shpCode
-  if (num > 20) {
-    num -= 20
-  }
+  const num = this.headers.shpCode
   if (!(num in shpFuncObj)) {
     throw new Error(`I don't know shp type "${num}"`)
   }
@@ -357,7 +385,7 @@ ParseShp.prototype.getRows = function () {
 ParseShp.prototype.getRow = function (offset) {
   const id = this.buffer.getInt32(offset)
   const len = this.buffer.getInt32(offset + 4) << 1
-  if (len === 0) {
+  if (len < 4) {
     return {
       id: id,
       len: len,
