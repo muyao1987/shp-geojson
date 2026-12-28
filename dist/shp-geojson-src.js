@@ -1,6 +1,6 @@
 /**
  * shp与geojson互转工具类
- * 编译日期：2026-12-28 18:20
+ * 编译日期：2026-12-28 20:06
  * 版权所有：Copyright by 木遥
  */
 (function (global, factory) {
@@ -11507,6 +11507,34 @@
     return aliases[key] || text
   };
 
+  const hasReplacementChar = (value) => {
+    if (typeof value === "string") {
+      return value.indexOf("\uFFFD") !== -1
+    }
+    if (Array.isArray(value)) {
+      return value.some(hasReplacementChar)
+    }
+    if (value && Object.prototype.toString.call(value) === "[object Object]") {
+      return Object.keys(value).some(function (key) {
+        return key.indexOf("\uFFFD") !== -1 || hasReplacementChar(value[key])
+      })
+    }
+    return false
+  };
+
+  const decodeDbf = (dbf, encoding) => {
+    const normalized = normalizeEncoding(encoding);
+    if (normalized) {
+      return parseDbf(dbf, normalized)
+    }
+    // 未指定编码且没有 .cpg 时：先按 UTF-8 解析，出现替代字符则按 GBK/GB18030 重新解析
+    const utf8Result = parseDbf(dbf, "utf-8");
+    if (!hasReplacementChar(utf8Result)) {
+      return utf8Result
+    }
+    return parseDbf(dbf, "gb18030")
+  };
+
   const resolveProj = (value) => {
     if (!value) {
       return false
@@ -11576,7 +11604,7 @@
    *
    * @param {ArrayBuffer|ArrayBufferView} buffer - zip 文件的二进制数据（如 fetch 的 arrayBuffer、File API 读取结果等）。
    * @param {Array<String>} [whiteList] - 额外允许解析的文件扩展名白名单（不包含点号），如 ["json"]。
-   * @param {String} [encoding] - dbf 属性表编码，如 "utf-8"、"gbk"；未指定时尝试使用包内 .cpg 文件的编码。
+   * @param {String} [encoding] - dbf 属性表编码，如 "utf-8"、"gbk"；未指定时尝试使用包内 .cpg 文件的编码，缺少 .cpg 时自动识别 UTF-8/GBK。
    * @param {String} [crs] - 指定坐标系（EPSG 编码或 proj4 定义串）；未指定时使用包内 .prj 文件；两者解析失败时按 EPSG:4326 处理并在控制台提示。
    * @returns {Promise<Object|Array<Object>>} 解析结果：包内只有一个图层时返回 GeoJSON FeatureCollection（或 JSON 对象），多个图层时返回数组；每个结果附带 fileName 属性标识来源文件名。
    * @throws 当包内未找到任何可解析的图层时抛出 "no layers founds"。
@@ -11658,7 +11686,7 @@
       }
       let dbf;
       if (dbfData) {
-        dbf = parseDbf(dbfData, normalizeEncoding(encoding || cpgData));
+        dbf = decodeDbf(dbfData, encoding || cpgData);
       }
       const parsed = combine([parseShp(shp, trans), dbf]);
       parsed.fileName = layer.name;
@@ -11690,7 +11718,7 @@
     if (!dbf) {
       return
     }
-    return parseDbf(dbf, normalizeEncoding(encoding || cpg))
+    return decodeDbf(dbf, encoding || cpg)
   };
 
   /* 判断 URL 路径的扩展名是否为指定后缀（内部辅助函数）。 */
@@ -11716,7 +11744,7 @@
    *
    * @param {String|ArrayBuffer|ArrayBufferView|Object} base - 数据源，具体支持形式见函数说明。
    * @param {Array<String>} [whiteList] - 仅 zip 解析时有效，额外允许解析的文件扩展名白名单。
-   * @param {String} [encoding] - dbf 属性表编码，如 "utf-8"、"gbk"。
+   * @param {String} [encoding] - dbf 属性表编码，如 "utf-8"、"gbk"；未指定且缺少 .cpg 时自动识别 UTF-8/GBK。
    * @param {String} [crs] - 指定坐标系（EPSG 编码或 proj4 定义串），仅 zip 解析时有效，优先于包内 .prj 文件。
    * @returns {Promise<Object|Array<Object>>} GeoJSON FeatureCollection；zip 内含多个图层时返回数组。
    * @throws {TypeError} base 不是字符串、二进制数据，也不是包含 shp 属性的对象时抛出。
@@ -11808,7 +11836,7 @@
    */
   const _parseDbf = function (dbf, cpg) {
     dbf = toDataView(dbf);
-    return parseDbf(dbf, normalizeEncoding(cpg))
+    return decodeDbf(dbf, cpg)
   };
 
   exports.combine = combine;
